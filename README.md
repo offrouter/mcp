@@ -91,12 +91,15 @@ Pick one by setting an environment variable. If you set both, the key is used.
 
 ## Tools
 
-- **list_models** lists the models with context length and price per million tokens, and the image models with their price per image.
-- **ask** sends a prompt to one model and returns the answer, what it cost, and a link to its signed receipt.
+- **list_models** lists the chat models with context length and price per million tokens (and which ones read images), then the image, speech to text, embedding and rerank models with their prices.
+- **ask** sends a prompt to one model and returns the answer, what it cost, and a link to its signed receipt. Add up to 4 `images` (local paths, URLs or data URLs; PNG, JPEG, WebP or GIF, up to 8 MB each) for a model that reads them, like `gemma-4-31b` or `kimi-k3`. Images are read on your machine and encrypted with the prompt, so the gateway never sees them; a URL is downloaded here first. Images need a key or a wallet.
 - **generate_image** makes 1 to 4 images from a text prompt on a private image model (like `flux-2-klein`), priced per image. The images come back inline and are saved as files. Image models don't take end to end encryption yet, so the prompt reaches the gateway in the clear; it's still served in the TEE and nothing is stored. Needs a key or a wallet.
 - **web_search** searches the web from inside an OffRouter enclave, so the search engine sees the enclave and never your machine, IP or account. Emails, keys, card numbers and the like are taken out of the query before it leaves. The query and the results are encrypted end to end to a key the enclave's Intel TDX quote vouches for, checked on your machine first. $0.008 a search. Needs a key or a wallet.
 - **web_fetch** reads a page as clean text the same way: the site sees the enclave, with no cookies or referrer, and the URL and page are encrypted end to end. $0.002 a page. Needs a key or a wallet.
-- **compare** runs the same prompt on 2 to 4 models in parallel, so you can see the answers and costs side by side.
+- **transcribe_audio** turns a recording into text on a private speech model (`whisper-large-v3` or `voxtral-small-24b`), priced per minute, from a local file or a URL up to 25 MB. Ask for `timestamps` to get timed segments. Audio isn't end to end encrypted: it reaches the gateway in the clear on its way to the TEE, and nothing is kept. Needs a key or a wallet.
+- **embed** turns up to 256 texts into vectors on a private embedding model, saves them to a JSON file, and shows how similar the texts are to each other. Not end to end encrypted. Needs a key or a wallet.
+- **rerank** orders up to 100 documents by how well they answer a query, with a score each, on a private rerank model. Not end to end encrypted. Needs a key or a wallet.
+- **compare** runs the same prompt on 2 to 4 models in parallel, so you can see the answers and costs side by side. It takes `images` too.
 - **account** shows the key balance and recent spend, the wallet address and cap, or what's left on the demo.
 - **verify_enclave** checks the enclave from your machine right now and shows the key your prompts are encrypted to.
 - **list_agents** lists the agents published on [OffRouter Studio](https://offrouter.org/studio): what each does, its model, how its runs have gone and whether it has a ready standing. Filter by a search term or to ready agents only.
@@ -120,7 +123,8 @@ The verified key is cached until shortly before it expires. If the enclave rejec
 
 To be clear about what this does and doesn't hide:
 
-- The gateway can't read your messages or the answers.
+- The gateway can't read your messages, the images you attach, or the answers.
+- Audio for `transcribe_audio`, texts for `embed` and `rerank`, and prompts for `generate_image` are not end to end encrypted yet: the gateway passes them to the TEE in the clear, and doesn't keep them.
 - The gateway still sees which model you picked, settings like `max_tokens` and `temperature`, the size of the ciphertext, the token counts the enclave reports, timing, your IP address, and who paid.
 - With a wallet, the payment itself is a normal onchain transfer, so it's public.
 - Your MCP client (Claude, Cursor and so on) sees the prompt and the answer, because that's where they come from and go to. This server protects the hop from your machine to the model.

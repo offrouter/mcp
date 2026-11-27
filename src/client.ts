@@ -4,6 +4,7 @@
 import { EnclaveCache } from './attest.js';
 import type { Config } from './config.js';
 import { encryptRequest, encryptWebRequest, type Session } from './e2ee.js';
+import { loadAudio, loadImage, MAX_IMAGES } from './media.js';
 import { makeWallet, settlement, type Wallet } from './pay.js';
 import { receiptSigned, WebEnclaveCache } from './web.js';
 
@@ -26,7 +27,36 @@ export type ChatInput = {
   system?: string;
   max_tokens?: number;
   temperature?: number;
+  /** Local image paths, http(s) URLs or data URLs, for a model that reads images. */
+  images?: string[];
 };
+
+/** A model that is not a chat model: transcription, embedding or rerank. */
+export type ToolModel = {
+  id: string;
+  type: 'transcription' | 'embedding' | 'rerank';
+  context_length?: number;
+  input_usdc_per_mtok?: number;
+  usdc_per_minute?: number;
+  max_audio_seconds?: number;
+  discount_pct?: number;
+};
+
+export type TranscribeInput = { file: string; model?: string; language?: string; prompt?: string; timestamps?: boolean };
+export type TranscribeResult = {
+  model: string;
+  text: string;
+  language?: string;
+  duration?: number;
+  segments?: { start: number; end: number; text: string }[];
+  chargeUsd: number | null;
+  receiptUrl: string | null;
+  paidWith: 'key' | 'wallet';
+  transaction?: string;
+};
+
+export type EmbedResult = { model: string; vectors: number[][]; tokens: number; chargeUsd: number | null; receiptUrl: string | null; paidWith: 'key' | 'wallet'; transaction?: string };
+export type RerankResult = { model: string; results: { index: number; score: number }[]; tokens: number; chargeUsd: number | null; receiptUrl: string | null; paidWith: 'key' | 'wallet'; transaction?: string };
 
 export type ImageModel = { id: string; type: 'image'; max_images: number; usdc_per_image: number; discount_pct?: number };
 
@@ -142,9 +172,86 @@ export class OffRouter {
     return this.catalog.list;
   }
 
-  /** The chat models. Image models are served by generateImage, so they are left out. */
+  /** The chat models. Image, transcription, embedding and rerank models have their own calls, so they are left out. */
   async listModels(): Promise<Model[]> {
-    return ((await this.all()) as Model[]).filter((m) => m.type !== 'image');
+    return ((await this.all()) as Model[]).filter((m) => !m.type || m.type === 'chat');
+  }
+
+  /** Transcription, embedding and rerank models. */
+  async listToolModels(type?: ToolModel['type']): Promise<ToolModel[]> {
+    return ((await this.all()) as ToolModel[]).filter((m) => (type ? m.type === type : ['transcription', 'embedding', 'rerank'].includes(m.type)));
+  }
+
+  /** The model to use for a call: the one asked for, which must be of that type, or the first of that type. */
+  private async pick(type: ToolModel['type'], asked: string | undefined, prefer?: string): Promise<ToolModel> {
+    const models = await this.listToolModels(type);
+    const id = asked ?? (models.find((m) => m.id === prefer) ?? models[0])?.id;
+    const entry = models.find((m) => m.id === id);
+    if (!entry) throw new ApiError(asked ? `There is no ${type} model called "${asked}". ${type} models: ${models.map((m) => m.id).join(', ') || 'none'}.` : `OffRouter has no ${type} model right now.`, 404, 'model_not_found');
+    return entry;
+  }
+
+  private paidHeaders(what: string): Record<string, string> {
+    const { mode } = this.config;
+    if (mode === 'demo') throw new ApiError(`${what} needs a key or a wallet: the free demo only serves one chat model. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.`, 402);
+    return mode === 'key' ? { authorization: `Bearer ${this.config.apiKey}` } : {};
+  }
+
+  private paid(res: Response) {
+    const charge = res.headers.get('x-offrouter-charge-usd');
+    const mode = this.config.mode as 'key' | 'wallet';
+    return {
+      chargeUsd: charge == null ? null : Number(charge),
+      receiptUrl: res.headers.get('x-offrouter-receipt-url'),
+      paidWith: mode,
+      transaction: mode === 'wallet' ? settlement(res.headers)?.transaction : undefined,
+    };
+  }
+
+  /**
+   * Speech to text. The file is uploaded to the gateway and transcribed inside a TEE; audio does not take
+   * end to end encryption, so the gateway passes it on in the clear, and keeps nothing.
+   */
+  async transcribe(input: TranscribeInput): Promise<TranscribeResult> {
+    const headers = this.paidHeaders('Transcription');
+    const model = await this.pick('transcription', input.model, 'whisper-large-v3');
+    const { blob, name } = await loadAudio(input.file);
+    const form = new FormData();
+    form.set('model', model.id);
+    form.set('file', blob, name);
+    if (input.language) form.set('language', input.language);
+    if (input.prompt) form.set('prompt', input.prompt);
+    if (input.timestamps) form.set('response_format', 'verbose_json');
+    const res = await this.send_('/v1/audio/transcriptions', headers, form);
+    const out: any = await res.json();
+    return {
+      model: model.id,
+      text: String(out.text ?? '').trim(),
+      ...(out.language ? { language: String(out.language) } : {}),
+      ...(typeof out.duration === 'number' ? { duration: out.duration } : {}),
+      ...(Array.isArray(out.segments) ? { segments: out.segments.map((s: any) => ({ start: Number(s.start), end: Number(s.end), text: String(s.text ?? '').trim() })) } : {}),
+      ...this.paid(res),
+    };
+  }
+
+  /** Embeddings, served in a TEE. Not end to end encrypted: the text reaches the gateway in the clear, and is not kept. */
+  async embed(input: { texts: string[]; model?: string }): Promise<EmbedResult> {
+    const headers = { 'content-type': 'application/json', ...this.paidHeaders('Embeddings') };
+    const model = await this.pick('embedding', input.model);
+    const res = await this.post('/v1/embeddings', headers, { model: model.id, input: input.texts });
+    const out: any = await res.json();
+    const vectors = [...(out.data ?? [])].sort((a: any, b: any) => (a.index ?? 0) - (b.index ?? 0)).map((d: any) => d.embedding as number[]);
+    return { model: model.id, vectors, tokens: out.usage?.total_tokens ?? out.usage?.prompt_tokens ?? 0, ...this.paid(res) };
+  }
+
+  /** Score documents against a query, served in a TEE. Not end to end encrypted, and not kept. */
+  async rerank(input: { query: string; documents: string[]; top_n?: number; model?: string }): Promise<RerankResult> {
+    const headers = { 'content-type': 'application/json', ...this.paidHeaders('Rerank') };
+    const model = await this.pick('rerank', input.model);
+    const res = await this.post('/v1/rerank', headers, { model: model.id, query: input.query, documents: input.documents, ...(input.top_n ? { top_n: input.top_n } : {}) });
+    const out: any = await res.json();
+    const results = (out.results ?? []).map((r: any) => ({ index: Number(r.index), score: Number(r.relevance_score ?? r.score) }));
+    return { model: model.id, results, tokens: out.usage?.total_tokens ?? out.meta?.billed_units?.input_tokens ?? 0, ...this.paid(res) };
   }
 
   async listImageModels(): Promise<ImageModel[]> {
@@ -206,11 +313,24 @@ export class OffRouter {
   }
 
   async chat(input: ChatInput): Promise<ChatResult> {
-    const messages: { role: string; content: string }[] = [];
-    if (input.system) messages.push({ role: 'system', content: input.system });
-    messages.push({ role: 'user', content: input.prompt });
-
     const { mode } = this.config;
+    const messages: { role: string; content: unknown }[] = [];
+    if (input.system) messages.push({ role: 'system', content: input.system });
+    if (input.images?.length) {
+      if (mode === 'demo') throw new ApiError('Images need a key or a wallet: the free demo takes text only. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.', 402);
+      if (input.images.length > MAX_IMAGES) throw new ApiError(`Send at most ${MAX_IMAGES} images in one call.`, 400);
+      const entry = (await this.listModels()).find((m) => m.id === input.model);
+      if (entry && !(entry.input_modalities ?? []).includes('image')) {
+        const vision = (await this.listModels()).filter((m) => (m.input_modalities ?? []).includes('image')).map((m) => m.id);
+        throw new ApiError(`${input.model} does not read images. Models that do: ${vision.join(', ') || 'none right now'}.`, 400, 'images_unsupported');
+      }
+      const urls = await Promise.all(input.images.map(loadImage));
+      // Text first, then the images: inside the encrypted message when encryption is on.
+      messages.push({ role: 'user', content: [{ type: 'text', text: input.prompt }, ...urls.map((url) => ({ type: 'image_url', image_url: { url } }))] });
+    } else {
+      messages.push({ role: 'user', content: input.prompt });
+    }
+
     const body: Record<string, unknown> = { model: input.model, messages };
     if (mode !== 'demo') {
       // Pay per call needs max_tokens, since the price is quoted as a ceiling. With a key it is optional,
@@ -291,10 +411,8 @@ export class OffRouter {
       if (!entry.e2ee?.model) throw new ApiError(`${model} does not support end to end encryption. Set OFFROUTER_E2EE=off to call it in the clear.`, 400);
       const enclave = await this.enclave.get();
       session = await encryptRequest(body, { key: enclave.key, model: entry.e2ee.model });
-      // Belt and braces: never send a request that still has the prompt in it.
-      const plain = (body.messages as { content: string }[]).map((m) => m.content).filter((c) => c.length >= 8);
-      const wire = JSON.stringify(session.body);
-      if (plain.some((c) => wire.includes(c))) throw new Error('Encryption did not apply, so the request was not sent.');
+      // Belt and braces: never send a request that still has the prompt, or an image, in it.
+      assertSealed(body, session.body);
       payload = session.body;
       Object.assign(headers, session.headers);
     }
@@ -385,12 +503,17 @@ export class OffRouter {
     };
   }
 
-  private async post(path: string, headers: Record<string, string>, payload: unknown, keyed = false): Promise<Response> {
+  private post(path: string, headers: Record<string, string>, payload: unknown, keyed = false): Promise<Response> {
+    return this.send_(path, headers, JSON.stringify(payload), keyed);
+  }
+
+  /** POST a body as it is (JSON text or a multipart form), paid from the wallet in wallet mode. */
+  private async send_(path: string, headers: Record<string, string>, body: string | FormData, keyed = false): Promise<Response> {
     const mode = keyed ? 'key' : this.config.mode;
     const doFetch = mode === 'wallet' ? this.wallet!.fetch : fetch;
     let res: Response;
     try {
-      res = await doFetch(`${this.config.baseUrl}${path}`, { method: 'POST', headers, body: JSON.stringify(payload) });
+      res = await doFetch(`${this.config.baseUrl}${path}`, { method: 'POST', headers, body });
     } catch (e) {
       const msg = (e as Error).message || String(e);
       if (mode === 'wallet' && /spendControls|maxAmountPerPayment/.test(msg)) {
@@ -425,7 +548,12 @@ export function assertSealed(plain: any, sealed: any): void {
   const wire = JSON.stringify(sealed);
   for (const m of plain?.messages ?? []) {
     if (m?.content == null) continue;
-    const parts: string[] = typeof m.content === 'string' ? [m.content] : Array.isArray(m.content) ? m.content.map((p: any) => (typeof p?.text === 'string' ? p.text : '')) : [];
+    const parts: string[] =
+      typeof m.content === 'string'
+        ? [m.content]
+        : Array.isArray(m.content)
+          ? m.content.map((p: any) => (typeof p?.text === 'string' ? p.text : typeof p?.image_url?.url === 'string' ? p.image_url.url.slice(-64) : ''))
+          : [];
     for (const p of parts) if (p.length >= 8 && wire.includes(JSON.stringify(p).slice(1, -1))) throw new Error('Encryption did not apply, so the request was not sent.');
   }
 }

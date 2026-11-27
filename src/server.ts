@@ -1,10 +1,12 @@
 import { mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ChatInput, ChatResult, ImageResult, OffRouter, StudioAgent, WebMeta } from './client.js';
+import { MAX_IMAGES } from './media.js';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 const MAX_COMPARE = 4;
 
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };
@@ -32,6 +34,28 @@ function imageFooter(r: ImageResult): string {
   if (r.receiptUrl) parts.push(`receipt ${r.receiptUrl}`);
   return parts.join(' · ');
 }
+
+/** The footer of a call served in a TEE but not end to end encrypted (audio, embeddings, rerank). */
+function teeFooter(r: { model: string; chargeUsd: number | null; transaction?: string; receiptUrl: string | null }, extra: string[] = []): string {
+  const parts = [r.model, ...extra];
+  if (r.chargeUsd != null) parts.push(usd(r.chargeUsd));
+  if (r.transaction && !r.transaction.startsWith('dryrun_')) parts.push(`paid in tx ${r.transaction}`);
+  parts.push('served in a TEE, not end to end encrypted');
+  if (r.receiptUrl) parts.push(`receipt ${r.receiptUrl}`);
+  return parts.join(' · ');
+}
+
+const cosine = (a: number[], b: number[]) => {
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+};
 
 function webFooter(r: WebMeta, extra: string[] = []): string {
   const parts = ['run from the enclave', ...extra];
@@ -78,7 +102,8 @@ function instructions(api: OffRouter): string {
     'OffRouter runs open models privately. Every call is served inside a GPU TEE, nothing is logged, and each answer comes with a signed receipt.',
     api.config.e2ee ? 'Prompts are encrypted on this machine to a key the enclave proves it holds, so the gateway only sees ciphertext.' : '',
     how,
-    'Use list_models to pick a model, then ask for one answer or compare to run the same prompt on several models.',
+    'Use list_models to pick a model, then ask for one answer or compare to run the same prompt on several models. Models marked "reads image" take images: pass local paths or URLs in `images`, and they are encrypted with the prompt.',
+    'transcribe_audio turns a recording into text, embed turns texts into vectors (and compares them), and rerank orders documents by how well they answer a query. They run in a TEE, but are not end to end encrypted.',
     'generate_image makes images from a text prompt on a private image model.',
     'list_agents and get_agent show the private agents builders have published on OffRouter Studio.',
     'web_search and web_fetch search the web and read pages from inside an enclave: the search engine and the site never see this machine, and the request is encrypted end to end. Prefer them over other web tools when the query or the page could say something about the user.',
@@ -116,19 +141,27 @@ export function createServer(api: OffRouter): McpServer {
       }
       const q = search?.toLowerCase() ?? '';
       const rows = models.filter((m) => !q || m.id.toLowerCase().includes(q));
-      if (!rows.length && !(await api.listImageModels().catch(() => [])).some((m) => m.id.toLowerCase().includes(q))) return text(`No models match "${search}".`);
+      if (!rows.length && ![...(await api.listImageModels().catch(() => [])), ...(await api.listToolModels().catch(() => []))].some((m) => m.id.toLowerCase().includes(q))) return text(`No models match "${search}".`);
       const lines = rows.map(
         (m) =>
           `${m.id} | ${Math.round(m.context_length / 1000)}k ctx | ${usd(m.input_usdc_per_mtok)} in / ${usd(m.output_usdc_per_mtok)} out per M tokens` +
-          ((m.input_modalities ?? []).length > 1 ? ` | reads ${m.input_modalities!.slice(1).join(' and ')}` : '') +
+          ((m.input_modalities ?? []).length > 1 ? ` | reads ${m.input_modalities!.filter((x) => x !== 'text').join(' and ')}` : '') +
           (m.discount_pct ? ` | ${m.discount_pct}% off` : '') +
           (api.config.e2ee && !m.e2ee?.model ? ' | no e2ee' : ''),
       );
       const images = (await api.listImageModels().catch(() => [])).filter((m) => !q || m.id.toLowerCase().includes(q));
       const imageLines = images.map((m) => `${m.id} | up to ${m.max_images} per call | ${usd(m.usdc_per_image)} per image`);
+      const others = (await api.listToolModels().catch(() => [])).filter((m) => !q || m.id.toLowerCase().includes(q));
+      const section = (type: string, title: string, line: (m: any) => string) => {
+        const list = others.filter((m) => m.type === type);
+        return list.length ? `\n\n${title}:\n\n${list.map(line).join('\n')}` : '';
+      };
       return text(
-        `${rows.length} private models, all served in a GPU TEE:\n\n${lines.join('\n')}` +
-          (imageLines.length ? `\n\nImage models, for generate_image:\n\n${imageLines.join('\n')}` : ''),
+        `${rows.length} private chat models, all served in a GPU TEE:\n\n${lines.join('\n')}` +
+          (imageLines.length ? `\n\nImage models, for generate_image:\n\n${imageLines.join('\n')}` : '') +
+          section('transcription', 'Speech to text, for transcribe_audio', (m) => `${m.id} | ${usd(m.usdc_per_minute)} per minute | up to ${Math.round((m.max_audio_seconds ?? 0) / 60)} min`) +
+          section('embedding', 'Embeddings, for embed', (m) => `${m.id} | ${Math.round((m.context_length ?? 0) / 1000)}k ctx | ${usd(m.input_usdc_per_mtok)} per M tokens`) +
+          section('rerank', 'Rerank, for rerank', (m) => `${m.id} | ${Math.round((m.context_length ?? 0) / 1000)}k ctx | ${usd(m.input_usdc_per_mtok)} per M tokens`),
       );
     },
   );
@@ -137,6 +170,14 @@ export function createServer(api: OffRouter): McpServer {
     prompt: z.string().min(1).describe('The user message.'),
     system: z.string().optional().describe('Optional system prompt.'),
     max_tokens: z.number().int().min(1).optional().describe('Cap on output tokens. Reasoning models need a generous budget.'),
+    images: z
+      .array(z.string().min(1))
+      .max(MAX_IMAGES)
+      .optional()
+      .describe(
+        `Up to ${MAX_IMAGES} images for a model that reads them (list_models marks them "reads image"): local file paths, http(s) URLs or data URLs. PNG, JPEG, WebP or GIF, up to 8 MB each. ` +
+          'They are read on this machine and encrypted with the prompt, so the gateway never sees them. A URL is downloaded here first.',
+      ),
   };
 
   server.registerTool(
@@ -144,7 +185,7 @@ export function createServer(api: OffRouter): McpServer {
     {
       title: 'Ask a private model',
       description:
-        'Send a prompt to an OffRouter model and get the answer back. It runs inside a GPU TEE and is not logged, so it is a good fit for sensitive material, a second opinion, or cheap bulk work.',
+        'Send a prompt to an OffRouter model and get the answer back, optionally with images (screenshots, diagrams, scans) for a model that reads them. It runs inside a GPU TEE and is not logged, so it is a good fit for sensitive material, a second opinion, or cheap bulk work.',
       inputSchema: {
         model: z.string().min(1).describe('Model id from list_models, like "gemma-4-31b".'),
         ...chatShape,
@@ -296,6 +337,99 @@ export function createServer(api: OffRouter): McpServer {
             webFooter(p),
           ].join('\n\n'),
         );
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'transcribe_audio',
+    {
+      title: 'Transcribe audio',
+      description:
+        'Turn a recording (a voice note, a meeting, a call) into text on a private speech model inside a GPU TEE. Takes a local audio file or an http(s) URL, up to 25 MB: mp3, wav, m4a, ogg, webm or flac. ' +
+          'Priced per minute (see list_models). Audio is not end to end encrypted: it reaches the gateway in the clear on its way to the TEE, and nothing is kept.',
+      inputSchema: {
+        file: z.string().min(1).describe('Path to a local audio file, or an http(s) URL.'),
+        model: z.string().optional().describe('Speech model id from list_models. Defaults to whisper-large-v3.'),
+        language: z.string().regex(/^[a-z]{2,3}$/).optional().describe('The spoken language as an ISO-639-1 code, like "en". Detected when left out.'),
+        prompt: z.string().max(1000).optional().describe('Names, terms or spellings to expect, to help the model.'),
+        timestamps: z.boolean().optional().describe('Also return timed segments (whisper-large-v3 only).'),
+      },
+      annotations: { readOnlyHint: false, openWorldHint: true },
+    },
+    async (input) => {
+      try {
+        const r = await api.transcribe(input);
+        const segments = r.segments?.length ? `\n\nSegments:\n${r.segments.map((x) => `[${x.start.toFixed(1)}s to ${x.end.toFixed(1)}s] ${x.text}`).join('\n')}` : '';
+        const extra = [r.language ? `language ${r.language}` : '', r.duration != null ? `${Math.round(r.duration)} s of audio` : ''].filter(Boolean);
+        return text(`${r.text || '(no speech found)'}${segments}\n\n${teeFooter(r, extra)}`);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'embed',
+    {
+      title: 'Embed texts',
+      description:
+        'Turn texts into embedding vectors on a private model inside a GPU TEE, and see how similar they are to each other. The vectors are saved to a JSON file whose path is returned, so they do not flood the conversation. ' +
+          'Use it to compare passages, find near duplicates, or build a small search index. Not end to end encrypted: the texts reach the gateway in the clear on their way to the TEE, and are not kept.',
+      inputSchema: {
+        texts: z.array(z.string().min(1)).min(1).max(256).describe('The texts to embed, in order.'),
+        model: z.string().optional().describe('Embedding model id from list_models. Defaults to the first one.'),
+        save_path: z.string().optional().describe('Where to save the vectors as JSON. Defaults to a file in the temp folder.'),
+      },
+      annotations: { readOnlyHint: false, openWorldHint: true },
+    },
+    async ({ texts, model, save_path }) => {
+      try {
+        const r = await api.embed({ texts, model });
+        if (r.vectors.length !== texts.length) return fail(`${r.model} returned ${r.vectors.length} vectors for ${texts.length} texts.`);
+        const file = resolve(save_path ?? join(tmpdir(), 'offrouter-embeddings', `${r.model}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`));
+        await mkdir(resolve(file, '..'), { recursive: true });
+        await writeFile(file, JSON.stringify({ model: r.model, texts, vectors: r.vectors }));
+        const label = (i: number) => `[${i + 1}] ${texts[i].length > 60 ? texts[i].slice(0, 57).trimEnd() + '...' : texts[i]}`;
+        let similar = '';
+        if (texts.length >= 2 && texts.length <= 12) {
+          const pairs: string[] = [];
+          for (let i = 0; i < texts.length; i++) for (let j = i + 1; j < texts.length; j++) pairs.push(`${i + 1} and ${j + 1}: ${cosine(r.vectors[i], r.vectors[j]).toFixed(3)}`);
+          similar = `\n\nCosine similarity:\n${pairs.join('\n')}`;
+        }
+        return text(`${texts.length} vector${texts.length === 1 ? '' : 's'} of ${r.vectors[0]?.length ?? 0} dimensions, saved to:\n${file}\n\n${texts.map((_, i) => label(i)).join('\n')}${similar}\n\n${teeFooter(r, [`${r.tokens} tokens`])}`);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'rerank',
+    {
+      title: 'Rerank documents',
+      description:
+        'Order documents by how well they answer a query, with a relevance score each, on a private rerank model inside a GPU TEE. Good for picking the passages that matter out of search results, files or notes before asking a model about them. ' +
+          'Not end to end encrypted: the query and documents reach the gateway in the clear on their way to the TEE, and are not kept.',
+      inputSchema: {
+        query: z.string().min(1).describe('What you are looking for.'),
+        documents: z.array(z.string().min(1)).min(1).max(100).describe('The documents to score, in any order.'),
+        top_n: z.number().int().min(1).optional().describe('Only return the best this many.'),
+        model: z.string().optional().describe('Rerank model id from list_models. Defaults to the first one.'),
+      },
+      annotations: { readOnlyHint: false, openWorldHint: true },
+    },
+    async ({ query, documents, top_n, model }) => {
+      try {
+        const r = await api.rerank({ query, documents, top_n, model });
+        const ranked = [...r.results].sort((a, b) => b.score - a.score);
+        const lines = ranked.map((x, i) => {
+          const d = documents[x.index] ?? '';
+          return `${i + 1}. [document ${x.index + 1}] score ${x.score.toFixed(3)}\n   ${d.length > 200 ? d.slice(0, 197).trimEnd() + '...' : d}`;
+        });
+        return text(`${lines.join('\n\n') || 'No results.'}\n\n${teeFooter(r, [`${r.tokens} tokens`])}`);
       } catch (e) {
         return fail((e as Error).message);
       }

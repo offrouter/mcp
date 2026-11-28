@@ -1,5 +1,7 @@
 # OffRouter MCP
 
+[![OffRouter MCP on Glama](https://glama.ai/mcp/servers/offrouter/mcp/badge)](https://glama.ai/mcp/servers/offrouter/mcp)
+
 An MCP server for [OffRouter](https://offrouter.org), private inference for agents.
 
 Every model on OffRouter runs inside a GPU TEE (Intel TDX plus an NVIDIA confidential GPU). Nothing is cached or logged, and every answer comes back with a signed receipt. This server goes one step further: it encrypts your prompt on your own machine, to a key the enclave proves it holds, before anything goes over the network. OffRouter's gateway sits in the middle and only ever sees ciphertext.

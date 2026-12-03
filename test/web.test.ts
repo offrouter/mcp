@@ -40,7 +40,7 @@ beforeAll(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   api = new OffRouter(loadConfig({ OFFROUTER_BASE_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, OFFROUTER_API_KEY: 'off_sk_web' }));
   // The quote check is covered against a real quote by hand; here the key is taken as checked.
-  api.web.get = async () => ({ publicKey: pair.public, gateway: signer.address, composeHash: null, search: true, fetch: true, priceUsd: { search: 0.008, fetch: 0.002 }, verifiedAt: Date.now() });
+  api.web.get = async () => ({ publicKey: pair.public, hybridPublicKey: null, gateway: signer.address, composeHash: null, search: true, fetch: true, priceUsd: { search: 0.008, fetch: 0.002 }, verifiedAt: Date.now() });
 });
 afterAll(() => server.close());
 beforeEach(() => (wire = []));

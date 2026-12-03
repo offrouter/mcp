@@ -15,6 +15,7 @@ import { x25519 } from '@noble/curves/ed25519';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha2';
+import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 
 /** An entry of `e2ee_public_keys` in the attestation report's key set. */
 export type ServiceKey = { key_id?: string; algo: string; public_key: string };
@@ -231,6 +232,53 @@ export async function encryptWebRequest(request: unknown, opts: { publicKey: str
       let plain: string;
       try {
         plain = await open(suite, client.secret, answer.response, responseAad(suite.algo, 'response', answer.id, opts.model, nonce, ts));
+      } catch {
+        throw new E2eeError('the answer did not decrypt with this request\'s key: it was not made by the enclave for this request');
+      }
+      return JSON.parse(plain);
+    },
+  };
+}
+
+// E2EE v3 for private web search and fetch: the key exchange is hybrid post-quantum, X-Wing
+// (ML-KEM-768 + X25519), so a request or answer recorded today cannot be opened later by breaking X25519
+// alone. One encapsulation per request; HKDF-SHA256 turns its shared secret into an AES-256-GCM key for
+// the request and one for the answer. Must match gateway/src/sealed.ts.
+//   request:  hex( x-wing ciphertext (1120) || nonce (12) || ciphertext || tag (16) )
+//   response: hex( nonce (12) || ciphertext || tag (16) )
+export const HYBRID_ALGO = 'xwing-aes-256-gcm-hkdf-sha256';
+
+/** A hybrid key's id: sha256 of its public key, in hex. Sent as X-Model-Pub-Key. */
+export const hybridKeyId = (publicKey: string) => hex(sha256(unhex(publicKey)));
+
+const gcmKey = (shared: Uint8Array, info: string) => crypto.subtle.importKey('raw', Uint8Array.from(hkdf(sha256, shared, undefined, info, 32)), 'AES-GCM', false, ['encrypt', 'decrypt']);
+
+/**
+ * Like encryptWebRequest, to the gateway enclave's hybrid key (`e2ee_hybrid` at GET /v1/web, checked by web.ts).
+ * `hybridPublicKey` is the whole X-Wing public key, hex (1216 bytes).
+ */
+export async function encryptWebRequestHybrid(request: unknown, opts: { hybridPublicKey: string; model: 'web-search' | 'web-fetch'; now?: number }): Promise<WebSession> {
+  const pub = unhex(opts.hybridPublicKey);
+  if (pub.length !== 1216) throw new E2eeError('an X-Wing public key is 1216 bytes');
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+  const ts = Math.floor((opts.now ?? Date.now()) / 1000);
+  const { cipherText, sharedSecret } = xwing.encapsulate(pub);
+  const reqKey = await gcmKey(sharedSecret, 'aci.e2ee.v3.xwing.request');
+  const resKey = await gcmKey(sharedSecret, 'aci.e2ee.v3.xwing.response');
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = JSON.stringify({ algo: HYBRID_ALGO, field: 'request', model: opts.model, nonce, purpose: 'aci.e2ee.request.v3', ts });
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: utf8.encode(aad) }, reqKey, utf8.encode(JSON.stringify(request))));
+  return {
+    body: { request: hex(Uint8Array.from([...cipherText, ...iv, ...sealed])) },
+    headers: { 'X-E2EE-Version': '3', 'X-Model-Pub-Key': hybridKeyId(opts.hybridPublicKey), 'X-E2EE-Nonce': nonce, 'X-E2EE-Timestamp': String(ts) },
+    async open(answer) {
+      if (typeof answer?.response !== 'string' || typeof answer?.id !== 'string') throw new E2eeError('the answer is not encrypted: it was not made by the enclave for this request');
+      let plain: string;
+      try {
+        const bytes = unhex(answer.response);
+        if (bytes.length < 12 + 16) throw new Error('short');
+        const raad = JSON.stringify({ algo: HYBRID_ALGO, field: 'response', id: answer.id, model: opts.model, nonce, purpose: 'aci.e2ee.response.v3', ts });
+        plain = text.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12), additionalData: utf8.encode(raad) }, resKey, bytes.slice(12)));
       } catch {
         throw new E2eeError('the answer did not decrypt with this request\'s key: it was not made by the enclave for this request');
       }

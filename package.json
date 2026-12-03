@@ -1,6 +1,6 @@
 {
   "name": "@offrouter/mcp",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "MCP server and private mode for coding agents on OffRouter private inference. Every model runs in a GPU TEE, and your prompts are encrypted to the enclave before they leave your machine.",
   "license": "MIT",
   "author": "OffRouter",
@@ -45,6 +45,7 @@
     "@modelcontextprotocol/sdk": "^1.32.1",
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^1.8.0",
+    "@noble/post-quantum": "^0.7.1",
     "@phala/aci-verifier": "^0.8.0",
     "@x402/evm": "^2.28.0",
     "@x402/fetch": "^2.28.0",

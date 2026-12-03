@@ -13,8 +13,10 @@ import { getAddress, verifyMessage, type Hex } from 'viem';
 import { AttestationError } from './attest.js';
 
 export type WebEnclave = {
-  /** The X25519 key requests are encrypted to. */
+  /** The X25519 key requests are encrypted to (E2EE v2). */
   publicKey: string;
+  /** The hybrid post-quantum key (X-Wing, E2EE v3), when the enclave offers one and its signer signed it. Preferred. */
+  hybridPublicKey: string | null;
   /** The enclave's signer: it signed the key, and it signs every receipt. */
   gateway: `0x${string}`;
   /** sha256 of the launch file the enclave booted (the compose hash in its boot log). */
@@ -27,6 +29,9 @@ export type WebEnclave = {
 
 /** What the signer signs to vouch for the web key. Must match gateway/src/sealed.ts. */
 export const keyStatement = (publicKey: string) => `OffRouter private web key v1: ${publicKey}`;
+
+/** What the signer signs to vouch for the hybrid web key. Must match gateway/src/sealed.ts. */
+export const hybridKeyStatement = (publicKey: string) => `OffRouter private web hybrid key v1 (X-Wing): ${publicKey}`;
 
 type BootEvent = { imr: number; event_type: number; digest: string; event?: string; event_payload?: string };
 
@@ -81,8 +86,18 @@ export async function verifyWebEnclave(baseUrl: string): Promise<WebEnclave> {
   const ok = await verifyMessage({ address: gateway, message: keyStatement(pub), signature: info.e2ee.signature as Hex }).catch(() => false);
   if (!ok) throw new AttestationError('the web key is not signed by the enclave\'s signer');
 
+  // 4. The hybrid key, if offered, signed by the same address. An unsigned or mis-signed one is not used.
+  let hybridPublicKey: string | null = null;
+  const hpub = String(info.e2ee_hybrid?.public_key ?? '').toLowerCase();
+  if (/^[0-9a-f]{2432}$/.test(hpub)) {
+    const hok = await verifyMessage({ address: gateway, message: hybridKeyStatement(hpub), signature: info.e2ee_hybrid.signature as Hex }).catch(() => false);
+    if (!hok) throw new AttestationError('the hybrid web key is not signed by the enclave\'s signer');
+    hybridPublicKey = hpub;
+  }
+
   return {
     publicKey: pub,
+    hybridPublicKey,
     gateway,
     composeHash,
     search: !!info.search?.available,

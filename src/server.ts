@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { ChatInput, ChatResult, ImageResult, OffRouter, StudioAgent, WebMeta } from './client.js';
 import { MAX_IMAGES } from './media.js';
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.5.1';
 const MAX_COMPARE = 4;
 
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };

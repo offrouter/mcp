@@ -3,7 +3,7 @@
 // messages to the enclave before anything goes over the network.
 import { EnclaveCache } from './attest.js';
 import type { Config } from './config.js';
-import { encryptRequest, encryptWebRequest, type Session } from './e2ee.js';
+import { encryptRequest, encryptWebRequest, encryptWebRequestHybrid, type Session } from './e2ee.js';
 import { loadAudio, loadImage, MAX_IMAGES } from './media.js';
 import { makeWallet, settlement, type Wallet } from './pay.js';
 import { receiptSigned, WebEnclaveCache } from './web.js';
@@ -474,7 +474,12 @@ export class OffRouter {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (mode === 'key') headers.authorization = `Bearer ${this.config.apiKey}`;
     const path = model === 'web-search' ? '/v1/web/search' : '/v1/web/fetch';
-    const session = this.config.e2ee ? await encryptWebRequest(request, { publicKey: enclave.publicKey, model }) : null;
+    // Hybrid post-quantum (v3) when the enclave offers a signed hybrid key, v2 otherwise.
+    const session = !this.config.e2ee
+      ? null
+      : enclave.hybridPublicKey
+        ? await encryptWebRequestHybrid(request, { hybridPublicKey: enclave.hybridPublicKey, model })
+        : await encryptWebRequest(request, { publicKey: enclave.publicKey, model });
     let res: Response;
     try {
       res = await this.post(path, { ...headers, ...(session?.headers ?? {}) }, session ? session.body : request);

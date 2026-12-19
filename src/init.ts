@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { execFileSync } from 'node:child_process';
-import { OffRouter, type Model } from './client.js';
+import { canEncrypt, OffRouter, type Model } from './client.js';
 import { loadConfig } from './config.js';
 import { DEFAULT_PORT } from './proxy.js';
 import { readSaved, writeSaved } from './store.js';
@@ -140,10 +140,11 @@ export async function runInit(opts: InitOptions = {}): Promise<{ port: number; s
     out();
 
     // 2. The model.
-    const models = (await api.listModels()).filter((m) => m.e2ee?.model);
+    // Coding agents send tools, which E2EE v3 (Locksley) refuses, so only v2 models are offered.
+    const models = (await api.listModels()).filter((m) => canEncrypt(m) && m.e2ee?.version === '2');
     if (!models.length) throw new Error('OffRouter lists no model with end to end encryption right now. Try again later.');
     let model = models.find((m) => m.id === (opts.model ?? saved.model)) ?? pickDefault(models)!;
-    if (opts.model && model.id !== opts.model) out(`${opts.model} does not take end to end encryption, using ${model.id}.`);
+    if (opts.model && model.id !== opts.model) out(`${opts.model} cannot run a coding agent with end to end encryption, using ${model.id}.`);
     if (rl && !opts.model) {
       out('Models with end to end encryption:');
       models.forEach((m, i) => out(`  ${String(i + 1).padStart(2)}. ${m.id.padEnd(22)} ${price(m)}${m.id === model.id ? '  (suggested)' : ''}`));

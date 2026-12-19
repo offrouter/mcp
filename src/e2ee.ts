@@ -11,6 +11,8 @@
 // an AES-256-GCM key, and the field's position in the request bound in as
 // associated data:
 //   hex( ephemeral_public_key || nonce (12) || ciphertext || tag (16) )
+// Locksley runs in OffRouter's own enclave and takes "E2EE v3" instead, whose key
+// exchange is hybrid post-quantum: see encryptHybrid.
 import { x25519 } from '@noble/curves/ed25519';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { hkdf } from '@noble/hashes/hkdf';
@@ -21,6 +23,11 @@ import { ml_kem768_x25519 as xwing } from '@noble/post-quantum/hybrid.js';
 export type ServiceKey = { key_id?: string; algo: string; public_key: string };
 
 export class E2eeError extends Error {}
+/** The request itself cannot be encrypted whole, so it was never sent. */
+export class UnsealableError extends E2eeError {
+  readonly status = 400;
+  readonly code = 'e2ee_unsupported_param';
+}
 
 const hex = (bytes: Uint8Array) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 function unhex(text: string): Uint8Array {
@@ -119,7 +126,7 @@ const ANSWER_FIELDS = ['content', 'reasoning', 'reasoning_content'];
 export type Session = {
   /** The request to send: the same body, with the content of every message encrypted. */
   body: any;
-  /** The five headers to send with it. */
+  /** The encryption headers to send with it. */
   headers: Record<string, string>;
   /** Did the enclave say it encrypted the answer? If not, do not read the answer as one: it was not made from your messages. */
   applied(headers: Headers | { get(name: string): string | null }): boolean;
@@ -128,6 +135,23 @@ export type Session = {
   /** One streamed chunk, with its encrypted fields opened. Chunks with nothing encrypted come back as they are. */
   decryptChunk<T = any>(chunk: T): Promise<T>;
 };
+
+/** Open the encrypted fields of every choice in an answer or a streamed chunk. */
+async function openChoicesWith(response: any, part: 'message' | 'delta', openField: (value: unknown, field: string, id: unknown) => Promise<unknown>): Promise<any> {
+  if (!response || !Array.isArray(response.choices)) return response;
+  const choices = await Promise.all(
+    response.choices.map(async (choice: any) => {
+      const inner = choice?.[part];
+      if (!inner || typeof inner !== 'object') return choice;
+      const opened = { ...inner };
+      // The field path names the choice by its own index, which a stream carries on each chunk.
+      const index = Number.isInteger(choice.index) ? choice.index : response.choices.indexOf(choice);
+      for (const name of ANSWER_FIELDS) if (name in inner) opened[name] = await openField(inner[name], `choices.${index}.${part}.${name}`, response.id);
+      return { ...choice, [part]: opened };
+    }),
+  );
+  return { ...response, choices };
+}
 
 /**
  * Encrypt a chat request to the enclave.
@@ -145,6 +169,7 @@ export type Session = {
  * each nonce once.
  */
 export async function encryptRequest(body: any, opts: { key: ServiceKey; model: string; now?: number }): Promise<Session> {
+  if (opts.key?.algo === HYBRID_ALGO) return encryptHybrid(body, opts);
   const suite = SUITES.find((s) => s.algo === opts.key?.algo);
   if (!suite) throw new E2eeError(`no support for the key type ${JSON.stringify(opts.key?.algo)}`);
   if (!body || !Array.isArray(body.messages)) throw new E2eeError('`messages` is required');
@@ -174,22 +199,6 @@ export async function encryptRequest(body: any, opts: { key: ServiceKey; model: 
       throw new E2eeError(`the answer's ${field} did not decrypt with this request's key: it was not made by the enclave for this request`);
     }
   };
-  const openChoices = async (response: any, part: 'message' | 'delta') => {
-    if (!response || !Array.isArray(response.choices)) return response;
-    const choices = await Promise.all(
-      response.choices.map(async (choice: any) => {
-        const inner = choice?.[part];
-        if (!inner || typeof inner !== 'object') return choice;
-        const opened = { ...inner };
-        // The field path names the choice by its own index, which a stream carries on each chunk.
-        const index = Number.isInteger(choice.index) ? choice.index : response.choices.indexOf(choice);
-        for (const name of ANSWER_FIELDS) if (name in inner) opened[name] = await openField(inner[name], `choices.${index}.${part}.${name}`, response.id);
-        return { ...choice, [part]: opened };
-      }),
-    );
-    return { ...response, choices };
-  };
-
   return {
     body: { ...body, messages },
     headers: {
@@ -200,8 +209,8 @@ export async function encryptRequest(body: any, opts: { key: ServiceKey; model: 
       'X-E2EE-Timestamp': String(ts),
     },
     applied: (headers) => headers.get('x-e2ee-applied') === 'true',
-    decryptCompletion: (completion) => openChoices(completion, 'message'),
-    decryptChunk: (chunk) => openChoices(chunk, 'delta'),
+    decryptCompletion: (completion) => openChoicesWith(completion, 'message', openField),
+    decryptChunk: (chunk) => openChoicesWith(chunk, 'delta', openField),
   };
 }
 
@@ -284,6 +293,75 @@ export async function encryptWebRequestHybrid(request: unknown, opts: { hybridPu
       }
       return JSON.parse(plain);
     },
+  };
+}
+
+// What a v3 chat cannot carry: it would travel outside the sealed fields, so the enclave refuses it.
+const UNSEALABLE = ['tools', 'tool_choice', 'functions', 'function_call', 'logprobs', 'top_logprobs', 'prompt_logprobs', 'echo'];
+
+/**
+ * E2EE v3 for a chat (Locksley): one X-Wing encapsulation per request, HKDF-SHA256 to a key for the
+ * request and one for the answer, and per field
+ *   hex( nonce (12) || ciphertext || tag (16) )
+ * What is encrypted is the same as in v2. Tool definitions and tool calls are refused here, before
+ * anything is sent or paid for, because the enclave refuses them.
+ * `fixed` is only for the test vectors.
+ */
+export async function encryptHybrid(
+  body: any,
+  opts: { key: ServiceKey; model: string; now?: number; fixed?: { rand: Uint8Array; nonce: string; ivs: Uint8Array[] } },
+): Promise<Session> {
+  if (!body || !Array.isArray(body.messages)) throw new E2eeError('`messages` is required');
+  if (typeof opts.model !== 'string' || !opts.model) throw new E2eeError('the model\'s `e2ee.model` name is required');
+  const refused = UNSEALABLE.filter((p) => body[p] != null && body[p] !== false);
+  if (body.messages.some((m: any) => Array.isArray(m?.tool_calls) && m.tool_calls.length)) refused.push('tool calls in messages');
+  if (refused.length) throw new UnsealableError(`An encrypted request to ${opts.model} cannot carry ${refused.join(', ')}: they would travel outside the encrypted fields. Use another model for this.`);
+  const pub = unhex(opts.key.public_key);
+  if (pub.length !== 1216) throw new E2eeError('an X-Wing public key is 1216 bytes');
+  // The key's id is its hash: computed here, never taken on trust.
+  const keyId = hybridKeyId(opts.key.public_key);
+  if (opts.key.key_id && opts.key.key_id.toLowerCase() !== keyId) throw new E2eeError('the key_id is not the sha256 of this public key');
+
+  const { cipherText, sharedSecret } = xwing.encapsulate(pub, opts.fixed?.rand);
+  const reqKey = await gcmKey(sharedSecret, 'aci.e2ee.v3.xwing.request');
+  const resKey = await gcmKey(sharedSecret, 'aci.e2ee.v3.xwing.response');
+  const nonce = opts.fixed?.nonce ?? hex(crypto.getRandomValues(new Uint8Array(32)));
+  const ts = Math.floor((opts.now ?? Date.now()) / 1000);
+
+  let sealed = 0;
+  const messages: any[] = [];
+  for (const [i, m] of body.messages.entries()) {
+    if (!m || m.content == null) {
+      messages.push(m);
+      continue;
+    }
+    const plaintext = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
+    const iv = Uint8Array.from(opts.fixed?.ivs[sealed] ?? crypto.getRandomValues(new Uint8Array(12)));
+    const aad = JSON.stringify({ algo: HYBRID_ALGO, field: `messages.${i}.content`, model: opts.model, nonce, purpose: 'aci.e2ee.request.v3', ts });
+    const bytes = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: utf8.encode(aad) }, reqKey, utf8.encode(plaintext)));
+    messages.push({ ...m, content: hex(iv) + hex(bytes) });
+    sealed++;
+  }
+  if (!sealed) throw new E2eeError('no message has any content to encrypt');
+
+  const openField = async (value: unknown, field: string, id: unknown): Promise<unknown> => {
+    if (typeof value !== 'string' || value === '') return value;
+    try {
+      const bytes = unhex(value);
+      if (bytes.length < 12 + 16) throw new Error('short');
+      const aad = JSON.stringify({ algo: HYBRID_ALGO, field, id: typeof id === 'string' ? id : '', model: opts.model, nonce, purpose: 'aci.e2ee.response.v3', ts });
+      return text.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12), additionalData: utf8.encode(aad) }, resKey, bytes.slice(12)));
+    } catch {
+      throw new E2eeError(`the answer's ${field} did not decrypt with this request's key: it was not made by the enclave for this request`);
+    }
+  };
+
+  return {
+    body: { ...body, messages },
+    headers: { 'X-E2EE-Version': '3', 'X-Model-Pub-Key': keyId, 'X-E2EE-Encap': hex(cipherText), 'X-E2EE-Nonce': nonce, 'X-E2EE-Timestamp': String(ts) },
+    applied: (headers) => headers.get('x-e2ee-applied') === 'true' && headers.get('x-e2ee-version') === '3',
+    decryptCompletion: (completion) => openChoicesWith(completion, 'message', openField),
+    decryptChunk: (chunk) => openChoicesWith(chunk, 'delta', openField),
   };
 }
 

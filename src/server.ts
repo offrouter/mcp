@@ -3,10 +3,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import type { ChatInput, ChatResult, ImageResult, OffRouter, StudioAgent, WebMeta } from './client.js';
+import { canEncrypt, type ChatInput, type ChatResult, type ImageResult, type OffRouter, type StudioAgent, type WebMeta } from './client.js';
 import { MAX_IMAGES } from './media.js';
 
-export const VERSION = '0.5.1';
+export const VERSION = '0.5.2';
 const MAX_COMPARE = 4;
 
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };
@@ -147,7 +147,8 @@ export function createServer(api: OffRouter): McpServer {
           `${m.id} | ${Math.round(m.context_length / 1000)}k ctx | ${usd(m.input_usdc_per_mtok)} in / ${usd(m.output_usdc_per_mtok)} out per M tokens` +
           ((m.input_modalities ?? []).length > 1 ? ` | reads ${m.input_modalities!.filter((x) => x !== 'text').join(' and ')}` : '') +
           (m.discount_pct ? ` | ${m.discount_pct}% off` : '') +
-          (api.config.e2ee && !m.e2ee?.model ? ' | no e2ee' : ''),
+          (m.privacy === 'shielded' ? ' | shielded: zero-retention host, not a TEE' : '') +
+          (api.config.e2ee && !canEncrypt(m) ? ' | no e2ee' : ''),
       );
       const images = (await api.listImageModels().catch(() => [])).filter((m) => !q || m.id.toLowerCase().includes(q));
       const imageLines = images.map((m) => `${m.id} | up to ${m.max_images} per call | ${usd(m.usdc_per_image)} per image`);
@@ -157,7 +158,7 @@ export function createServer(api: OffRouter): McpServer {
         return list.length ? `\n\n${title}:\n\n${list.map(line).join('\n')}` : '';
       };
       return text(
-        `${rows.length} private chat models, all served in a GPU TEE:\n\n${lines.join('\n')}` +
+        `${rows.length} chat models, served in a GPU TEE${rows.some((m) => m.privacy === 'shielded') ? ' unless marked shielded' : ''}:\n\n${lines.join('\n')}` +
           (imageLines.length ? `\n\nImage models, for generate_image:\n\n${imageLines.join('\n')}` : '') +
           section('transcription', 'Speech to text, for transcribe_audio', (m) => `${m.id} | ${usd(m.usdc_per_minute)} per minute | up to ${Math.round((m.max_audio_seconds ?? 0) / 60)} min`) +
           section('embedding', 'Embeddings, for embed', (m) => `${m.id} | ${Math.round((m.context_length ?? 0) / 1000)}k ctx | ${usd(m.input_usdc_per_mtok)} per M tokens`) +
@@ -491,24 +492,29 @@ export function createServer(api: OffRouter): McpServer {
     {
       title: 'Verify the enclave',
       description:
-        'Check the enclave right now from this machine: the Intel TDX quote, that the report is fresh, and that it booted the published code. Returns the key prompts are encrypted to.',
-      inputSchema: {},
+        'Check the enclave right now from this machine: the Intel TDX quote, that the report is fresh, and that it booted the published code. Returns the key prompts are encrypted to. Pass a model to check the enclave that serves it: Locksley runs in its own.',
+      inputSchema: { model: z.string().optional().describe('A model id from list_models, like "locksley-27b". Default: the enclave gateway most models run behind.') },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async () => {
+    async ({ model }) => {
       try {
-        const e = await api.enclave.refresh();
+        const entry = model ? (await api.listModels()).find((m) => m.id === model) : undefined;
+        if (model && !entry) return fail(`There is no model called "${model}". Call list_models to see what is available.`);
+        if (entry && !canEncrypt(entry)) return fail(`${model} does not take end to end encryption from this client, so there is no key to check.`);
+        const own = entry?.e2ee?.version === '3';
+        const e = await (entry ? api.enclaveFor(entry) : api.enclave).refresh();
         return text(
           [
             'The enclave checks out.',
             '- Intel TDX quote verified up to Intel\'s root certificate',
             '- The report covers a random nonce made here just now, so it is not a replay',
             '- The boot log replays to the measured launch file',
-            `Key set: ${e.keyset}`,
+            own ? '- The encryption key is bound by a second quote from the same machine' : '',
+            own ? `Runs: ${e.keyset}` : `Key set: ${e.keyset}`,
             `Encryption key: ${e.key.algo} ${e.key.public_key.slice(0, 16)}...`,
-            `Valid until: ${new Date(e.notAfter * 1000).toISOString()}`,
+            own ? '' : `Valid until: ${new Date(e.notAfter * 1000).toISOString()}`,
             e.commit ? `Enclave gateway code: ${e.repo ? `${e.repo}/tree/${e.commit}` : e.commit}` : '',
-            api.config.e2ee ? 'Prompts from this server are encrypted to that key.' : 'Encryption is off (OFFROUTER_E2EE=off), so prompts are sent in the clear to the gateway.',
+            api.config.e2ee ? (own ? `Prompts to ${model} are encrypted to that key, with a hybrid post-quantum key exchange.` : 'Prompts from this server are encrypted to that key, except to Locksley, which has its own (pass model: "locksley-27b").') : 'Encryption is off (OFFROUTER_E2EE=off), so prompts are sent in the clear to the gateway.',
           ]
             .filter(Boolean)
             .join('\n'),

@@ -8,8 +8,9 @@
 // What E2EE v2 covers: the content of every message, including tool results (the files your
 // agent reads). What it does not: tool definitions, the arguments of tool calls (so edits the
 // model writes through a tool), the model name and settings. See the README.
+// Locksley takes E2EE v3, which refuses tools altogether.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { ApiError, type OffRouter } from './client.js';
+import { ApiError, canEncrypt, type OffRouter } from './client.js';
 import type { Session } from './e2ee.js';
 
 export const DEFAULT_PORT = 7402;
@@ -115,7 +116,7 @@ export function createProxy(api: OffRouter, opts: ProxyOptions = {}): Server {
       }
 
       if (req.method === 'GET' && path === '/models') {
-        const models = (await api.listModels()).filter((m) => !api.config.e2ee || m.e2ee?.model);
+        const models = (await api.listModels()).filter((m) => !api.config.e2ee || canEncrypt(m));
         return json(res, 200, {
           object: 'list',
           data: models.map((m) => ({ id: m.id, object: 'model', owned_by: 'offrouter', context_length: m.context_length, input_usdc_per_mtok: m.input_usdc_per_mtok, output_usdc_per_mtok: m.output_usdc_per_mtok })),

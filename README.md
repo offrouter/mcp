@@ -60,7 +60,7 @@ npx -y @offrouter/mcp proxy    # run it while you code
 
 **What private mode encrypts:** the content of every message, including tool results, so files your agent opens and command output it reads are sealed.
 
-**What it doesn't encrypt:** tool definitions, the arguments of tool calls (so code the model writes through an edit tool), the model name and settings. The enclave protocol (E2EE v2) leaves these in the clear. They reach the gateway readable and are still served in the TEE with nothing stored. As with the MCP server, the gateway also sees sizes, timing, your IP and who paid.
+**What it doesn't encrypt:** tool definitions, the arguments of tool calls (so code the model writes through an edit tool), the model name and settings. The enclave protocol (E2EE v2) leaves these in the clear. Locksley uses E2EE v3, which refuses tools instead, so it can't run a coding agent through the proxy. They reach the gateway readable and are still served in the TEE with nothing stored. As with the MCP server, the gateway also sees sizes, timing, your IP and who paid.
 
 The proxy only answers clients on this machine. It listens on 127.0.0.1, rejects any other `Host`, and only accepts JSON. Any local program can still spend through it while it runs, so stop it when you're done. Private mode needs a prepaid key or `OFFROUTER_WALLET_KEY`; the free demo can't run a coding agent. When paying from a wallet, long coding contexts can exceed the default $0.10 cap per call, so raise `OFFROUTER_MAX_USD`.
 
@@ -103,7 +103,7 @@ Pick one by setting an environment variable. If you set both, the key is used.
 - **rerank** orders up to 100 documents by how well they answer a query, with a score each, on a private rerank model. Not end to end encrypted. Needs a key or a wallet.
 - **compare** runs the same prompt on 2 to 4 models in parallel, so you can see the answers and costs side by side. It takes `images` too.
 - **account** shows the key balance and recent spend, the wallet address and cap, or what's left on the demo.
-- **verify_enclave** checks the enclave from your machine right now and shows the key your prompts are encrypted to.
+- **verify_enclave** checks the enclave from your machine right now and shows the key your prompts are encrypted to. Pass `model: "locksley-27b"` to check Locksley's own enclave.
 - **list_agents** lists the agents published on [OffRouter Studio](https://offrouter.org/studio): what each does, its model, how its runs have gone and whether it has a ready standing. Filter by a search term or to ready agents only.
 - **get_agent** shows one Studio agent in full: its example tasks, latest evaluation, wallet and config hash.
 
@@ -120,6 +120,10 @@ Before the first call, the server fetches an attestation report for a random non
 If any of these fail, nothing is sent. If they pass, each message is encrypted to the enclave's X25519 key (HKDF-SHA256, then AES-256-GCM, with a fresh ephemeral key for every field). Each ciphertext is bound to the request's nonce and timestamp and to the model, so it can't be replayed or redirected to a different model. The answer comes back encrypted to a one-time key this server made for that request, and it's decrypted here. If the answer doesn't decrypt, it wasn't made by the enclave for your request, and the server throws it away.
 
 The verified key is cached until shortly before it expires. If the enclave rejects a request, usually because its key rotated, the server checks the enclave again and retries once.
+
+**Locksley** runs in OffRouter's own enclave, so it has its own report and key. The server checks that report the same way, plus a second Intel TDX quote that ties the encryption key to the same machine and launch file. Messages are then encrypted with a hybrid post-quantum key exchange (X-Wing: ML-KEM-768 with X25519). Encrypted Locksley requests can't carry tools, so Locksley answers without its live lookups. Set `OFFROUTER_E2EE=off` if you need those, and the prompt then reaches the gateway in the clear.
+
+Models marked `no e2ee` in `list_models` can't be encrypted from this client. The server refuses to send to them while encryption is on.
 
 ## What stays visible
 

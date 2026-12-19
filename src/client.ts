@@ -1,7 +1,7 @@
 // Talks to the OffRouter API. One chat() call handles all three ways to pay
 // (prepaid key, wallet, free demo) and, when encryption is on, seals the
 // messages to the enclave before anything goes over the network.
-import { EnclaveCache } from './attest.js';
+import { EnclaveCache, verifyHybridEnclave } from './attest.js';
 import type { Config } from './config.js';
 import { encryptRequest, encryptWebRequest, encryptWebRequestHybrid, type Session } from './e2ee.js';
 import { loadAudio, loadImage, MAX_IMAGES } from './media.js';
@@ -18,7 +18,9 @@ export type Model = {
   input_modalities?: string[];
   discount_pct?: number;
   min_output_tokens?: number;
-  e2ee?: { version: string; model: string };
+  e2ee?: { version: string; model: string } | null;
+  /** "shielded" models run on a zero-retention host, not in an enclave. */
+  privacy?: string;
 };
 
 export type ChatInput = {
@@ -149,10 +151,18 @@ export class ApiError extends Error {
   }
 }
 
+/** Can this client encrypt to the model's enclave? Orbio's own scheme (version orbio-3) is not supported here yet. */
+export const canEncrypt = (m: Model): boolean => !!m.e2ee?.model && (m.e2ee.version === '2' || m.e2ee.version === '3');
+
+// The enclave turned a request down in a way that usually means its key changed.
+const KEY_CHANGED = new Set(['e2ee_rejected', 'e2ee_stale_key']);
+
 const MODELS_TTL_MS = 5 * 60_000;
 
 export class OffRouter {
+  /** The enclave gateway most models run behind (E2EE v2). Locksley has its own: enclaveFor(). */
   readonly enclave: EnclaveCache;
+  private readonly hybrid = new Map<string, EnclaveCache>();
   readonly web: WebEnclaveCache;
   readonly wallet: Wallet | null;
   private catalog: { at: number; list: Promise<any[]> } | null = null;
@@ -161,6 +171,23 @@ export class OffRouter {
     this.enclave = new EnclaveCache(config.baseUrl);
     this.web = new WebEnclaveCache(config.baseUrl);
     this.wallet = config.mode === 'wallet' ? makeWallet(config) : null;
+  }
+
+  /** The checked key a model's requests are encrypted to: Phala's enclave gateway for v2, the model's own enclave for v3. */
+  enclaveFor(entry: Model): EnclaveCache {
+    if (entry.e2ee?.version !== '3') return this.enclave;
+    let cache = this.hybrid.get(entry.id);
+    if (!cache) {
+      const { id, e2ee } = entry;
+      cache = new EnclaveCache(this.config.baseUrl, (base) => verifyHybridEnclave(base, id, e2ee.model));
+      this.hybrid.set(id, cache);
+    }
+    return cache;
+  }
+
+  private async refreshKey(model: string): Promise<void> {
+    const entry = (await this.listModels()).find((m) => m.id === model);
+    await (entry ? this.enclaveFor(entry) : this.enclave).refresh();
   }
 
   private all(): Promise<any[]> {
@@ -344,8 +371,8 @@ export class OffRouter {
     } catch (e) {
       // The enclave takes each nonce once and rejects ciphertext for a key it no longer holds. The usual
       // cause is a rotated key, so check the enclave again and retry once with a fresh encryption.
-      if (e instanceof ApiError && e.code === 'e2ee_rejected' && this.config.e2ee) {
-        await this.enclave.refresh();
+      if (e instanceof ApiError && KEY_CHANGED.has(e.code ?? '') && this.config.e2ee) {
+        await this.refreshKey(input.model);
         return this.send(input.model, body);
       }
       throw e;
@@ -361,8 +388,8 @@ export class OffRouter {
     try {
       return await this.openChatOnce(body, apiKey);
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'e2ee_rejected' && this.config.e2ee) {
-        await this.enclave.refresh();
+      if (e instanceof ApiError && KEY_CHANGED.has(e.code ?? '') && this.config.e2ee) {
+        await this.refreshKey(String(body?.model ?? ''));
         return this.openChatOnce(body, apiKey);
       }
       throw e;
@@ -383,9 +410,9 @@ export class OffRouter {
       const model = String(body?.model ?? '');
       const entry = (await this.listModels()).find((m) => m.id === model);
       if (!entry) throw new ApiError(`There is no model called "${model}" on OffRouter.`, 404, 'model_not_found');
-      if (!entry.e2ee?.model) throw new ApiError(`${model} does not support end to end encryption, so private mode will not send it. Pick a model from GET /v1/models on this proxy.`, 400, 'e2ee_unsupported');
-      const enclave = await this.enclave.get();
-      session = await encryptRequest(body, { key: enclave.key, model: entry.e2ee.model });
+      if (!canEncrypt(entry)) throw new ApiError(`${model} does not support end to end encryption from this client, so private mode will not send it. Pick a model from GET /v1/models on this proxy.`, 400, 'e2ee_unsupported');
+      const enclave = await this.enclaveFor(entry).get();
+      session = await encryptRequest(body, { key: enclave.key, model: entry.e2ee!.model });
       assertSealed(body, session.body);
       payload = session.body;
       Object.assign(headers, session.headers);
@@ -408,9 +435,9 @@ export class OffRouter {
     if (this.config.e2ee) {
       const entry = (await this.listModels()).find((m) => m.id === model);
       if (!entry) throw new ApiError(`There is no model called "${model}". Call list_models to see what is available.`, 404, 'model_not_found');
-      if (!entry.e2ee?.model) throw new ApiError(`${model} does not support end to end encryption. Set OFFROUTER_E2EE=off to call it in the clear.`, 400);
-      const enclave = await this.enclave.get();
-      session = await encryptRequest(body, { key: enclave.key, model: entry.e2ee.model });
+      if (!canEncrypt(entry)) throw new ApiError(`${model} does not support end to end encryption from this client. Set OFFROUTER_E2EE=off to call it in the clear.`, 400);
+      const enclave = await this.enclaveFor(entry).get();
+      session = await encryptRequest(body, { key: enclave.key, model: entry.e2ee!.model });
       // Belt and braces: never send a request that still has the prompt, or an image, in it.
       assertSealed(body, session.body);
       payload = session.body;
@@ -547,7 +574,7 @@ export class OffRouter {
 
 /**
  * Belt and braces for a whole conversation: refuse to send a request whose wire form still has any
- * message's text in it. Tool call arguments are not covered, since E2EE v2 leaves them in the clear.
+ * message's text in it. Tool call arguments are not covered, since E2EE v2 leaves them in the clear (v3 refuses them).
  */
 export function assertSealed(plain: any, sealed: any): void {
   const wire = JSON.stringify(sealed);

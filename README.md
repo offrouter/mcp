@@ -4,13 +4,13 @@
 
 An MCP server for [OffRouter](https://offrouter.org), private inference for agents.
 
-Every model on OffRouter runs inside a GPU TEE (Intel TDX plus an NVIDIA confidential GPU). Nothing is cached or logged, and every answer comes back with a signed receipt. This server goes one step further: it encrypts your prompt on your own machine, to a key the enclave proves it holds, before anything goes over the network. OffRouter's gateway sits in the middle and only ever sees ciphertext.
+Sealed models on OffRouter run inside a GPU TEE (Intel TDX plus an NVIDIA confidential GPU), and every answer from one comes back with a signed receipt. A few models are shielded instead: an outside host can read the prompt but is not told who sent it, and there is no receipt. `list_models` marks them, and this server refuses to send to them while encryption is on. OffRouter does not cache or log prompts. This server goes one step further: it encrypts your prompt on your own machine, to a key the enclave proves it holds, before anything goes over the network. OffRouter's gateway sits in the middle and only ever sees ciphertext.
 
 That is the main reason to run this locally instead of using the hosted endpoint at `https://offrouter.org/mcp`. A remote MCP server has to read your prompt to build the request. This one never sends it in the clear.
 
 ## Quick start
 
-You don't need an account to try it. With no configuration it uses OffRouter's free demo (one model, a few calls a day).
+You don't need an account to try it. With no configuration it uses OffRouter's free demo (a few chat models, a limited number of calls a day).
 
 **Claude Code**
 
@@ -70,7 +70,7 @@ Pick one by setting an environment variable. If you set both, the key is used.
 
 | Setup | How it pays | Good for |
 | --- | --- | --- |
-| nothing | Free demo, limited to one model and 5 calls a day | Trying it out |
+| nothing | Free demo, a few chat models with a daily limit (`account` shows what is left) | Trying it out |
 | `OFFROUTER_API_KEY` | A prepaid key, billed per token | Everyday use |
 | `OFFROUTER_WALLET_KEY` | Pay per call with x402 from your own wallet | Agents that hold their own funds |
 
@@ -106,8 +106,26 @@ Pick one by setting an environment variable. If you set both, the key is used.
 - **verify_enclave** checks the enclave from your machine right now and shows the key your prompts are encrypted to. Pass `model: "locksley-27b"` to check Locksley's own enclave.
 - **list_agents** lists the agents published on [OffRouter Studio](https://offrouter.org/studio): what each does, its model, how its runs have gone and whether it has a ready standing. Filter by a search term or to ready agents only.
 - **get_agent** shows one Studio agent in full: its example tasks, latest evaluation, wallet and config hash.
+- **paper_agent_create** starts a private trading agent with pretend money. See below.
+- **paper_agent_status** shows the paper agents made on this machine: balance, result so far and recent decisions, each with a receipt.
+- **paper_agent_control** pauses, resumes or closes one.
 
 The same calls are on the client, `listAgents()` and `getAgent(id)`, and need no key or wallet: the Studio directory is public.
+
+## Paper trading agents
+
+Ask your agent: "Start a paper trading agent with $1,000 that buys $25 of ETH when it is 1% below its recent average."
+
+On a schedule, a private model reads your strategy and the live [Private Swap](https://offrouter.org/swap) price on Robinhood Chain, then buys ETH with pretend dollars or waits. It is free, needs no key or wallet, and cannot move real money.
+
+- **It only buys ETH.** It never sells, and it stops when its pretend balance is spent.
+- **It looks at most once an hour.** You set the most it may spend per buy and per day. Private Swap's own limit per order applies too.
+- **Your strategy is read inside an enclave** and is never sent back. On the way there it passes OffRouter's gateway, which does not store or log it. It is not end to end encrypted.
+- **Its key stays on your machine**, in `~/.offrouter/paper-agents.json`, readable by you only. Keep that file: without it you cannot check on the agent or stop it.
+- **A model makes the decisions**, so it can misread a strategy. Check its recent looks with `paper_agent_status`.
+- **Places are limited.** Close agents you are done with.
+
+Results are simulated: a real order can fill at a different price. None of this is financial advice.
 
 ## How the encryption works
 

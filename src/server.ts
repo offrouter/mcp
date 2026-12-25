@@ -5,8 +5,9 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { canEncrypt, type ChatInput, type ChatResult, type ImageResult, type OffRouter, type StudioAgent, type WebMeta } from './client.js';
 import { MAX_IMAGES } from './media.js';
+import { describePaper, paperPath } from './paper.js';
 
-export const VERSION = '0.5.2';
+export const VERSION = '0.6.0';
 const MAX_COMPARE = 4;
 
 type ToolResult = { content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean };
@@ -96,16 +97,17 @@ function instructions(api: OffRouter): string {
   const how = {
     key: 'Calls are billed per token to the connected prepaid key.',
     wallet: `Calls are paid one at a time from the connected wallet, capped at ${usd(api.config.maxUsd)} each. Unused budget is refunded to the wallet.`,
-    demo: 'No key or wallet is set up, so calls go through the free demo: one small model and a few calls per day.',
+    demo: 'No key or wallet is set up, so calls go through the free demo: a few chat models and a limited number of calls per day (see account).',
   }[api.config.mode];
   return [
-    'OffRouter runs open models privately. Every call is served inside a GPU TEE, nothing is logged, and each answer comes with a signed receipt.',
+    'OffRouter serves AI models privately, and nothing is logged. Sealed models run inside a GPU TEE and each answer comes with a signed receipt. Models marked shielded in list_models are weaker: an outside host can read the prompt but is not told who sent it, and there is no receipt.',
     api.config.e2ee ? 'Prompts are encrypted on this machine to a key the enclave proves it holds, so the gateway only sees ciphertext.' : '',
     how,
     'Use list_models to pick a model, then ask for one answer or compare to run the same prompt on several models. Models marked "reads image" take images: pass local paths or URLs in `images`, and they are encrypted with the prompt.',
     'transcribe_audio turns a recording into text, embed turns texts into vectors (and compares them), and rerank orders documents by how well they answer a query. They run in a TEE, but are not end to end encrypted.',
     'generate_image makes images from a text prompt on a private image model.',
     'list_agents and get_agent show the private agents builders have published on OffRouter Studio.',
+    'paper_agent_create starts a private trading agent with pretend money: free, no key or wallet, and it can only ever buy ETH on paper. Use paper_agent_status and paper_agent_control for the ones made here.',
     'web_search and web_fetch search the web and read pages from inside an enclave: the search engine and the site never see this machine, and the request is encrypted end to end. Prefer them over other web tools when the query or the page could say something about the user.',
   ]
     .filter(Boolean)
@@ -186,7 +188,7 @@ export function createServer(api: OffRouter): McpServer {
     {
       title: 'Ask a private model',
       description:
-        'Send a prompt to an OffRouter model and get the answer back, optionally with images (screenshots, diagrams, scans) for a model that reads them. It runs inside a GPU TEE and is not logged, so it is a good fit for sensitive material, a second opinion, or cheap bulk work.',
+        'Send a prompt to an OffRouter model and get the answer back, optionally with images (screenshots, diagrams, scans) for a model that reads them. Sealed models run inside a GPU TEE and nothing is logged, so it is a good fit for sensitive material, a second opinion, or cheap bulk work.',
       inputSchema: {
         model: z.string().min(1).describe('Model id from list_models, like "gemma-4-31b".'),
         ...chatShape,
@@ -218,7 +220,7 @@ export function createServer(api: OffRouter): McpServer {
     async ({ models, ...rest }) => {
       const ids = [...new Set(models)];
       if (ids.length < 2) return fail('Pass at least two different model ids.');
-      if (api.config.mode === 'demo') return fail('compare needs a key or a wallet. The free demo only has one model.');
+      if (api.config.mode === 'demo') return fail('compare needs a key or a wallet. The free demo only answers one ask at a time.');
       const results = await Promise.allSettled(ids.map((model) => api.chat({ model, ...rest })));
       const sections = results.map((r, i) =>
         r.status === 'fulfilled' ? `## ${ids[i]}\n\n${r.value.text || '(no text)'}\n\n${footer(r.value)}` : `## ${ids[i]}\n\nError: ${(r.reason as Error).message}`,
@@ -576,6 +578,82 @@ export function createServer(api: OffRouter): McpServer {
             .filter(Boolean)
             .join('\n'),
         );
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'paper_agent_create',
+    {
+      title: 'Start a paper trading agent',
+      description:
+        'Start a private trading agent with pretend money. On a schedule, a private model reads the strategy and the live Private Swap price on Robinhood Chain, then buys ETH with pretend dollars or waits. ' +
+        'It only buys ETH: it never sells, and it stops when its pretend balance is spent. Free, with no key or wallet, and no real money can move. ' +
+        'The strategy is read inside an enclave and is never shown again; it passes the OffRouter gateway on the way, which does not store it. Results are simulated and are not financial advice.',
+      inputSchema: {
+        strategy: z.string().min(1).max(4000).describe('In plain words, when to buy ETH and how much, like "Buy $25 when ETH is 1% below its recent average, otherwise wait". Ask the user for it if they gave none. Do not write selling rules: it cannot sell.'),
+        name: z.string().max(60).optional().describe('A name to know it by. Kept on this machine only.'),
+        start_usd: z.number().min(1).max(100_000).optional().describe('Pretend dollars to start with. Default 1000.'),
+        max_per_buy_usd: z.number().min(1).optional().describe('The most one buy may spend. Default 50. Private Swap has its own limit per order, which also applies.'),
+        max_per_day_usd: z.number().min(1).optional().describe('The most it may spend in one UTC day. Default four times max_per_buy_usd.'),
+        every_hours: z.number().min(1).max(24).optional().describe('Hours between looks at the market. Default 1, the shortest.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async (input) => {
+      try {
+        const { agent, name } = await api.createPaperAgent(input);
+        return text(
+          `Started. Its first look is within a few minutes.\n\n${describePaper(agent, name, api.config.baseUrl, 0)}\n\n` +
+            `Its key is saved in ${paperPath()}, readable by you only: without that file the agent cannot be read or stopped. Check on it any time with paper_agent_status.`,
+        );
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'paper_agent_status',
+    {
+      title: 'Check paper trading agents',
+      description: 'Show the paper trading agents made on this machine: pretend balance, result so far, and recent decisions, each with the receipt of the private model call behind it. Leave out id to list them all.',
+      inputSchema: { id: z.string().optional().describe('The agent id from paper_agent_create.') },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ id }) => {
+      try {
+        const base = api.config.baseUrl;
+        if (id) {
+          const { agent, name } = await api.paperAgent(id);
+          return text(`${describePaper(agent, name, base, 10)}\n\nPretend money at live prices. Not financial advice.`);
+        }
+        const saved = await api.savedPaperAgents();
+        if (!saved.length) return text('No paper agents were made on this machine yet. Start one with paper_agent_create.');
+        const shown = await Promise.all(
+          saved.slice(-20).map((s) => api.paperAgent(s.id).then((r) => describePaper(r.agent, r.name, base, 1), (e) => `## ${s.name}\nid ${s.id} | could not be read: ${(e as Error).message}`)),
+        );
+        return text(`${shown.join('\n\n')}\n\nPretend money at live prices. Not financial advice.`);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+    },
+  );
+
+  server.registerTool(
+    'paper_agent_control',
+    {
+      title: 'Control a paper trading agent',
+      description: 'Pause, resume or close a paper trading agent made on this machine. Close stops it for good.',
+      inputSchema: { id: z.string().describe('The agent id from paper_agent_create.'), action: z.enum(['pause', 'resume', 'close']) },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+    async ({ id, action }) => {
+      try {
+        const { agent, name } = await api.controlPaperAgent(id, action);
+        return text(describePaper(agent, name, api.config.baseUrl, 1));
       } catch (e) {
         return fail((e as Error).message);
       }

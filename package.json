@@ -1,7 +1,7 @@
 {
   "name": "@offrouter/mcp",
-  "version": "0.5.2",
-  "description": "MCP server and private mode for coding agents on OffRouter private inference. Every model runs in a GPU TEE, and your prompts are encrypted to the enclave before they leave your machine.",
+  "version": "0.6.0",
+  "description": "MCP server and private mode for coding agents on OffRouter private inference. Sealed models run in a GPU TEE, and your prompts are encrypted to the enclave before they leave your machine. Includes free paper trading agents.",
   "license": "MIT",
   "author": "OffRouter",
   "homepage": "https://offrouter.org",

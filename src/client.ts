@@ -7,6 +7,7 @@ import { encryptRequest, encryptWebRequest, encryptWebRequestHybrid, type Sessio
 import { loadAudio, loadImage, MAX_IMAGES } from './media.js';
 import { makeWallet, settlement, type Wallet } from './pay.js';
 import { receiptSigned, WebEnclaveCache } from './web.js';
+import { MAX_STRATEGY_BYTES, readPaperAgents, toAtomic, updatePaperAgents, type PaperAgent, type PaperInput, type SavedAgent } from './paper.js';
 
 export type Model = {
   id: string;
@@ -220,7 +221,7 @@ export class OffRouter {
 
   private paidHeaders(what: string): Record<string, string> {
     const { mode } = this.config;
-    if (mode === 'demo') throw new ApiError(`${what} needs a key or a wallet: the free demo only serves one chat model. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.`, 402);
+    if (mode === 'demo') throw new ApiError(`${what} needs a key or a wallet: the free demo only serves chat. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.`, 402);
     return mode === 'key' ? { authorization: `Bearer ${this.config.apiKey}` } : {};
   }
 
@@ -291,7 +292,7 @@ export class OffRouter {
    */
   async generateImage(input: ImageInput): Promise<ImageResult> {
     const { mode } = this.config;
-    if (mode === 'demo') throw new ApiError('Image generation needs a key or a wallet: the free demo only serves one chat model. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.', 402);
+    if (mode === 'demo') throw new ApiError('Image generation needs a key or a wallet: the free demo only serves chat. Set OFFROUTER_API_KEY or OFFROUTER_WALLET_KEY.', 402);
     const models = await this.listImageModels();
     const model = input.model ?? models[0]?.id;
     if (!model) throw new ApiError('OffRouter has no image model right now.', 404, 'model_not_found');
@@ -323,8 +324,11 @@ export class OffRouter {
   }
 
   /** What the free demo allows and what this IP has left today. */
-  demoInfo(): Promise<any> {
-    return this.getJson('/v1/demo');
+  async demoInfo(): Promise<any> {
+    const d: any = await this.getJson('/v1/demo');
+    // The demo serves some models only unencrypted. This client seals every call unless told not to, so it cannot use those.
+    if (this.config.e2ee) d.models = (d.models ?? []).filter((m: string) => !(d.plain_models ?? []).includes(m));
+    return d;
   }
 
   /** The Studio directory: the newest agents first, closed ones left out. */
@@ -337,6 +341,76 @@ export class OffRouter {
   async getAgent(id: string): Promise<StudioAgent> {
     if (!/^0x[0-9a-fA-F]{32}$/.test(id)) throw new ApiError('An agent id is 0x followed by 32 hex characters.', 400, 'invalid_agent_id');
     return this.getJson(`/v1/studio/agents/${id}/public`);
+  }
+
+  /**
+   * Start a paper trading agent. It needs no key or wallet: the model calls are on us and the money is pretend.
+   * The strategy is read by the enclave; it passes our gateway on the way, which does not store or log it.
+   */
+  async createPaperAgent(input: PaperInput): Promise<{ agent: PaperAgent; name: string }> {
+    const strategy = input.strategy.trim();
+    if (!strategy) throw new ApiError('Say how the agent should decide when to buy.', 400);
+    if (Buffer.byteLength(strategy) > MAX_STRATEGY_BYTES) throw new ApiError(`Keep the strategy under ${MAX_STRATEGY_BYTES} bytes.`, 400);
+    const info: any = await this.getJson('/v1/agents');
+    const pair = (info.pairs ?? []).find((p: any) => p.symbol_in === 'USDG' && p.symbol_out === 'ETH');
+    if (!info.paper || !pair) throw new ApiError('Paper agents are not available right now.', 503, 'paper_unavailable');
+    const start = input.start_usd ?? 1000;
+    const perBuy = input.max_per_buy_usd ?? Math.min(50, start);
+    const perDay = input.max_per_day_usd ?? Math.max(perBuy, Math.min(perBuy * 4, start));
+    if (perDay < perBuy) throw new ApiError('max_per_day_usd must be at least max_per_buy_usd.', 400);
+    // Before anything is made: the one copy of the agent's key has to have somewhere to go.
+    await updatePaperAgents((list) => list);
+    const made: any = await (
+      await this.plainPost('/v1/agents', {
+        paper: true,
+        paper_balance: toAtomic(start, pair.decimals_in),
+        token_in: pair.token_in,
+        token_out: pair.token_out,
+        strategy,
+        interval_sec: Math.max(Math.round((input.every_hours ?? 1) * 3600), info.paper.min_interval_sec),
+        max_per_run: toAtomic(perBuy, pair.decimals_in),
+        max_per_day: toAtomic(perDay, pair.decimals_in),
+      })
+    ).json();
+    const { key, next: _next, ...agent } = made;
+    const name = input.name?.trim() || `Paper agent ${String(agent.id).slice(2, 8)}`;
+    try {
+      await updatePaperAgents((list) => [...list, { id: agent.id, key, name, baseUrl: this.config.baseUrl, createdAt: new Date().toISOString() }]);
+    } catch (e) {
+      // Without its key nobody could ever read or stop it, so it is not left running.
+      await this.plainPost(`/v1/agents/${agent.id}/close`, undefined, { 'x-agent-key': key }).catch(() => {});
+      throw new Error(`The agent's key could not be saved, so the agent was closed: ${(e as Error).message}`);
+    }
+    return { agent, name };
+  }
+
+  /** The paper agents made from this machine, on this API. */
+  async savedPaperAgents(): Promise<SavedAgent[]> {
+    return (await readPaperAgents()).filter((a) => a.baseUrl === this.config.baseUrl);
+  }
+
+  private async savedPaperAgent(id: string): Promise<SavedAgent> {
+    const found = (await this.savedPaperAgents()).find((a) => a.id.toLowerCase() === id.trim().toLowerCase());
+    if (!found) throw new ApiError(`No paper agent with id ${id} was made on this machine. Call paper_agent_status with no id to list yours.`, 404, 'agent_not_found');
+    return found;
+  }
+
+  async paperAgent(id: string): Promise<{ agent: PaperAgent; name: string }> {
+    const saved = await this.savedPaperAgent(id);
+    return { agent: await this.getJson(`/v1/agents/${saved.id}`, { 'x-agent-key': saved.key }), name: saved.name };
+  }
+
+  async controlPaperAgent(id: string, action: 'pause' | 'resume' | 'close'): Promise<{ agent: PaperAgent; name: string }> {
+    const saved = await this.savedPaperAgent(id);
+    await this.plainPost(`/v1/agents/${saved.id}/${action}`, undefined, { 'x-agent-key': saved.key });
+    return this.paperAgent(id);
+  }
+
+  /** POST with no payment and no OffRouter key, whatever this server pays with: paper agents are free. */
+  private async plainPost(path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
+    const res = await fetch(`${this.config.baseUrl}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    if (!res.ok) throw await apiError(res);
+    return res;
   }
 
   async chat(input: ChatInput): Promise<ChatResult> {
@@ -621,7 +695,14 @@ async function readStream(res: Response, session: Session | null): Promise<{ tex
     const data = line.slice(5).trim();
     if (!data || data === '[DONE]') return;
     // Named events (offrouter.forwarded, offrouter.stored) are the gateway's own notes, not model output.
+    // The demo sends its token counts only in offrouter.stored, never in a chunk.
     if (event) {
+      if (event === 'offrouter.stored') {
+        try {
+          const note = JSON.parse(data);
+          if (!usage && Number.isInteger(note.prompt_tokens)) usage = { prompt_tokens: note.prompt_tokens, completion_tokens: note.completion_tokens ?? 0 };
+        } catch {}
+      }
       event = '';
       return;
     }
